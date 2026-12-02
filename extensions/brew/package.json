@@ -71,7 +71,8 @@
       "subtitle": "Brew",
       "description": "Review available upgrades, choose which to apply, and run it",
       "mode": "view",
-      "keywords": ["outdated", "homebrew"]
+      "keywords": ["outdated", "homebrew"],
+      "backgroundTasks": true
     },
     {
       "name": "show-vulnerabilities",
@@ -117,7 +118,8 @@
       "subtitle": "Brew",
       "description": "Upgrade brew formulae & casks",
       "mode": "view",
-      "keywords": ["homebrew"]
+      "keywords": ["homebrew"],
+      "backgroundTasks": true
     },
     {
       "name": "manage-services",
@@ -290,6 +292,15 @@
       "name": "verboseLogging",
       "required": false,
       "title": "Debug Logging",
+      "type": "checkbox"
+    },
+    {
+      "default": false,
+      "description": "Simulate `brew update`, `fetch` and `upgrade` when upgrading, so the upgrade flow can be tested repeatedly without changing anything. Outdated packages are still read from Homebrew.",
+      "label": "Simulate upgrades (dry run)",
+      "name": "simulateUpgrades",
+      "required": false,
+      "title": "Testing",
       "type": "checkbox"
     }
   ],
