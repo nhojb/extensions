@@ -20,6 +20,7 @@ import { execBrewWithProgress, BrewProgress, DEFAULT_STALE_TIMEOUT_MS } from "./
 import { getErrorMessage, ensureError, StaleProcessError, BrewLockError, upgradeSkipReason } from "../errors";
 import { preferences } from "../preferences";
 import { brewPinnedIdentifiers, isPinnedPackage, normalizeOutdatedResults } from "./helpers";
+import { simulateBrewWithProgress } from "./simulate";
 
 /// Upgrade Types
 
@@ -94,6 +95,12 @@ export interface UpgradeOptions {
   /** AbortSignal for cancellation */
   cancel?: AbortSignal;
   /**
+   * Simulate the commands that change the installation (`update`, `fetch`, `upgrade`). `outdated`
+   * still runs for real, so the run reports the actual outdated packages. Defaults to the
+   * "Simulate Upgrades" preference.
+   */
+  dryRun?: boolean;
+  /**
    * Restrict the run to these packages. The run still resolves its own
    * outdated list (after its own `brew update`) and upgrades the intersection
    * of that list with the selection — a package that is no longer outdated is
@@ -136,10 +143,18 @@ export async function brewUpgradeOutdated(options?: UpgradeOptions): Promise<Upg
   const staleTimeoutMs = options?.staleTimeoutMs ?? DEFAULT_STALE_TIMEOUT_MS;
   const verboseLogging = preferences.verboseLogging ?? false;
   const execOptions = { staleTimeoutMs, verboseLogging };
+  const dryRun = options?.dryRun ?? preferences.simulateUpgrades ?? false;
+  const execMutating: typeof execBrewWithProgress = dryRun
+    ? (cmd, onProgress, signal) =>
+        simulateBrewWithProgress(Array.isArray(cmd) ? cmd.join(" ") : cmd, onProgress, signal)
+    : execBrewWithProgress;
+  if (dryRun) {
+    actionsLogger.log("Simulating upgrade (dry run)");
+  }
 
   // Step 1: Update brew - 'outdated' is only reliable after a 'brew update'
   onEvent?.({ type: "update" });
-  await execBrewWithProgress("update", undefined, cancel, execOptions);
+  await execMutating("update", undefined, cancel, execOptions);
 
   // Step 2: Check for outdated packages
   onEvent?.({ type: "check" });
@@ -221,10 +236,10 @@ export async function brewUpgradeOutdated(options?: UpgradeOptions): Promise<Upg
 
     try {
       if (formulaNames.length > 0) {
-        await execBrewWithProgress(`fetch ${formulaNames.join(" ")}`, onFetchProgress, cancel, execOptions);
+        await execMutating(`fetch ${formulaNames.join(" ")}`, onFetchProgress, cancel, execOptions);
       }
       if (caskNames.length > 0) {
-        await execBrewWithProgress(`fetch --cask ${caskNames.join(" ")}`, onFetchProgress, cancel, execOptions);
+        await execMutating(`fetch --cask ${caskNames.join(" ")}`, onFetchProgress, cancel, execOptions);
       }
       actionsLogger.log("Pre-fetch completed", { packages: packages.length });
     } catch (error) {
@@ -259,7 +274,7 @@ export async function brewUpgradeOutdated(options?: UpgradeOptions): Promise<Upg
 
     try {
       const cmd = `upgrade ${pkg.isCask ? "--cask " : ""}${pkg.name}`;
-      const result = await execBrewWithProgress(
+      const result = await execMutating(
         cmd,
         (progress) => onEvent?.({ type: "package", package: pkg, status: "upgrading", progress }),
         cancel,

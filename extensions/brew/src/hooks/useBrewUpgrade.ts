@@ -1,12 +1,13 @@
 /**
  * Hook for upgrading all outdated packages.
  *
- * Progress is reported via the toast/HUD. The per-package status is exposed so
- * that a list can show it, e.g. as the icon of each item.
+ * Progress is reported on the background task, which Root Search lists, and the
+ * result via the toast/HUD if the command is still open. The per-package status
+ * is exposed so that a list can show it, e.g. as the icon of each item.
  */
 
 import { useCallback, useRef, useState } from "react";
-import { showToast, Toast } from "@raycast/api";
+import { BackgroundTask, showToast, Toast } from "@raycast/api";
 import {
   actionsLogger,
   brewUpgradeOutdated,
@@ -22,7 +23,26 @@ import {
   type OutdatedResults,
   type UpgradePackage,
   type UpgradePackageStatus,
+  type UpgradeSummary,
 } from "../utils";
+
+/**
+ * Thrown from the background task when the run was canceled or packages failed, so Root Search lists
+ * it that way. The hook unwraps it and reports the summary like any other run.
+ */
+class UpgradeIncompleteError extends Error {
+  constructor(readonly summary: UpgradeSummary) {
+    super(
+      summary.canceled ? "Upgrade canceled" : `Failed to upgrade ${summary.failed.map((pkg) => pkg.name).join(", ")}`,
+    );
+    // Raycast lists a task that throws an AbortError as cancelled
+    this.name = summary.canceled ? "AbortError" : "UpgradeIncompleteError";
+  }
+}
+
+function withDetail(step: string, detail?: string): string {
+  return detail ? `${step}: ${detail}` : step;
+}
 
 /** Upgrade status of a package. */
 export interface PackageState {
@@ -85,60 +105,81 @@ export function useBrewUpgrade(): BrewUpgrade {
 
       actionsLogger.log("Starting upgrade process");
 
-      const toast = showActionToast({ title: "Upgrading", message: "Updating Homebrew…", cancelable: true });
+      const toast = showActionToast({ title: "Upgrading Homebrew packages", cancelable: true });
       toastRef.current = toast;
 
-      // Progress is reported via the toast: only the package status is reflected in the list
+      // Detailed progress goes to the background task: only the package status is reflected in the list
       let total = 0;
       let finished = 0;
+      let step = "Upgrading";
       let inRun = new Set<string>();
 
       try {
-        const summary = await brewUpgradeOutdated({
-          greedy: preferences.greedyUpgrades,
-          cancel: toast.abort?.signal,
-          selection,
-          onEvent: (event) => {
-            switch (event.type) {
-              case "update":
-                toast.updateTitle("Upgrading");
-                toast.updateMessage("Updating Homebrew…");
-                break;
-              case "check":
-                toast.updateMessage("Checking for upgrades…");
-                break;
-              case "start":
-                total = event.packages.length;
-                // The counter denominator. Pinned packages are reported as
-                // skipped but were filtered out before the run, so they are not
-                // in here — count only what the run actually attempts.
-                inRun = new Set(event.packages.map(upgradeKey));
-                setOutdated(event.outdated);
-                break;
-              case "prefetch":
-                toast.updateTitle(`Downloading ${formatCount(total, "package")}`);
-                toast.updateMessage(event.progress?.message ?? "");
-                break;
-              case "package":
-                if (event.status === "upgrading" && event.progress) {
-                  // Download/install progress is shown in the toast only, to avoid
-                  // re-rendering the list for every line of brew output
-                  toast.updateMessage(event.progress.message);
-                } else {
-                  if (event.status === "upgrading") {
-                    toast.updateTitle(`Upgrading ${event.package.name} (${finished + 1}/${total})`);
-                    toast.updateMessage("");
-                  } else if (inRun.has(upgradeKey(event.package))) {
-                    // Terminal status for a package this run attempted. A runtime
-                    // decline counts; a pinned skip does not, because it was never
-                    // in the denominator.
-                    finished += 1;
-                  }
-                  setState(upgradeKey(event.package), { status: event.status, message: event.message });
+        // A background task, so the upgrade keeps running when the user closes the command. Raycast
+        // lists it in Root Search with its progress, and it can be cancelled there. A task cannot
+        // use toasts, so the toast only changes once it is done.
+        const summary = await BackgroundTask.run(
+          { id: "upgrade", title: "Upgrading Homebrew packages" },
+          async (task) => {
+            const cancel = toast.abort ? AbortSignal.any([toast.abort.signal, task.signal]) : task.signal;
+            const summary = await brewUpgradeOutdated({
+              greedy: preferences.greedyUpgrades,
+              cancel,
+              selection,
+              onEvent: (event) => {
+                switch (event.type) {
+                  case "update":
+                    task.update("Updating Homebrew…");
+                    break;
+                  case "check":
+                    task.update("Checking for upgrades…");
+                    break;
+                  case "start":
+                    total = event.packages.length;
+                    // The counter denominator. Pinned packages are reported as
+                    // skipped but were filtered out before the run, so they are not
+                    // in here — count only what the run actually attempts.
+                    inRun = new Set(event.packages.map(upgradeKey));
+                    setOutdated(event.outdated);
+                    break;
+                  case "prefetch":
+                    step = `Downloading ${formatCount(total, "package")}`;
+                    task.update(withDetail(step, event.progress?.message));
+                    break;
+                  case "package":
+                    if (event.status === "upgrading" && event.progress) {
+                      // Download/install progress is shown in Root Search only, to avoid
+                      // re-rendering the list for every line of brew output
+                      task.update(withDetail(step, event.progress.message));
+                    } else {
+                      if (event.status === "upgrading") {
+                        step = `Upgrading ${event.package.name} (${finished + 1}/${total})`;
+                        task.update(step);
+                      } else if (inRun.has(upgradeKey(event.package))) {
+                        // Terminal status for a package this run attempted. A runtime
+                        // decline counts; a pinned skip does not, because it was never
+                        // in the denominator.
+                        finished += 1;
+                      }
+                      setState(upgradeKey(event.package), { status: event.status, message: event.message });
+                    }
+                    break;
                 }
-                break;
+              },
+            });
+            if (summary.canceled || summary.failed.length > 0) {
+              throw new UpgradeIncompleteError(summary);
             }
+            task.update(
+              summary.upgraded.length === 0
+                ? "Nothing to upgrade"
+                : `Upgraded ${formatCount(summary.upgraded.length, "package")}`,
+            );
+            return summary;
           },
+        ).catch((error: unknown) => {
+          if (error instanceof UpgradeIncompleteError) return error.summary;
+          throw error;
         });
 
         if (summary.canceled) {
