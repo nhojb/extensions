@@ -1,14 +1,13 @@
 /**
  * Shared list of outdated formulae & casks.
  *
- * Used by both the outdated & upgrade commands.
+ * Used by Show Upgrades.
  */
 
 import React from "react";
 import { Icon, List } from "@raycast/api";
 import { getProgressIcon } from "@raycast/utils";
 import { OutdatedCask, OutdatedFormula, OutdatedResults, preferences, type UpgradePackageStatus } from "../utils";
-import type { PackageState } from "../hooks/useBrewUpgrade";
 import { OutdatedActionPanel } from "./actionPanels";
 import { OutdatedErrorView } from "./outdatedErrorView";
 import { InstallableFilterType, placeholder } from "./filter";
@@ -22,6 +21,12 @@ import {
   type RowHighlight,
 } from "../utils/upgrade-selection";
 import { ERROR_ICON, IN_PROGRESS_ICON, STATUS_COLOR, UPDATE_AVAILABLE_ICON, UP_TO_DATE_ICON } from "./palette";
+
+/** Upgrade status of a package. */
+export interface PackageState {
+  status: UpgradePackageStatus;
+  message?: string;
+}
 
 /** Icon for a list item, e.g. an upgrade status indicator. Defaults to `PENDING_ICON`. */
 export type OutdatedIcon = (

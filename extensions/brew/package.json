@@ -117,7 +117,7 @@
       "title": "Upgrade All",
       "subtitle": "Brew",
       "description": "Upgrade brew formulae & casks",
-      "mode": "view",
+      "mode": "no-view",
       "keywords": ["homebrew"],
       "backgroundTasks": true
     },

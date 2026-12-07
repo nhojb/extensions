@@ -7,8 +7,9 @@
  * All. A pin is a lock, matching brew's own behavior: a pinned package cannot
  * be selected, and upgrading one means unpinning it first, which selects it.
  * Formulae and casks behave identically here.
- * Upgrades are reported via the toast/HUD, with the icon of each item
- * reflecting its selection and upgrade status.
+ * The run is a background task: Raycast returns to Root Search once it starts,
+ * and shows its progress and result there. A package upgraded on its own from
+ * its row reports via the toast, and its icon reflects its upgrade status.
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -37,13 +38,13 @@ import {
   type SelectablePackage,
   type SelectionState,
 } from "./utils/upgrade-selection";
+import { startUpgradeTask } from "./utils/upgrade-task";
 import { useBrewOutdated } from "./hooks/useBrewOutdated";
-import { useBrewUpgrade } from "./hooks/useBrewUpgrade";
 import { InstallableFilterDropdown, InstallableFilterType } from "./components/filter";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { OutdatedActionSections, OutdatedUpgradeAction, UpgradingActionPanel } from "./components/actionPanels";
+import { OutdatedActionSections, OutdatedUpgradeAction } from "./components/actionPanels";
 import { pin, unpin } from "./components/actions";
-import { OutdatedList, statusIcon } from "./components/outdatedList";
+import { OutdatedList, statusIcon, type PackageState } from "./components/outdatedList";
 import { UpgradePreview } from "./components/installPreview";
 import { STATUS_COLOR } from "./components/palette";
 
@@ -65,7 +66,13 @@ function ShowUpgradesContent() {
   const [filter, setFilter] = useState(InstallableFilterType.all);
   const [searchText, setSearchText] = useState("");
   const { isLoading, isRefreshing, data, error, revalidate, cancelRefresh } = useBrewOutdated();
-  const upgrade = useBrewUpgrade();
+  // Upgrade status of the packages upgraded on their own from their row, keyed by `upgradeKey`
+  const [packageStates, setPackageStates] = useState<ReadonlyMap<string, PackageState>>(new Map());
+  const setPackageState = useCallback(
+    (pkg: UpgradePackage, state: PackageState) =>
+      setPackageStates((previous) => new Map(previous).set(upgradeKey(pkg), state)),
+    [],
+  );
 
   // The user's last full selection map; the review selection shown is this
   // merged with the freshest package list (new packages get the default,
@@ -75,45 +82,21 @@ function ShowUpgradesContent() {
   // until brew's own data catches up.
   const [pinOverrides, setPinOverrides] = useState<ReadonlyMap<string, boolean>>(new Map());
 
-  // During a run the review deliberately stays on the pre-run data: a
-  // package the run's update discovered was not reviewed and must read "Not
-  // in this upgrade" rather than selected. After the run the review follows
-  // the re-fetch below and settles to post-run reality, falling back to the
-  // run's own snapshot only until data exists.
-  const reviewSource = upgrade.isUpgrading ? data : (data ?? upgrade.outdated);
-
-  // After a run, re-fetch so the review reflects what is outdated now:
-  // upgraded packages drop off (the toast reports the count), failures stay
-  // visible with their status, and a completed review is never backed by the
-  // snapshot taken before the upgrades. The run already did its own brew
-  // update, so this fetch is cheap and current.
-  const wasUpgradingRef = useRef(false);
-  useEffect(() => {
-    if (upgrade.isUpgrading) {
-      wasUpgradingRef.current = true;
-      return;
-    }
-    if (wasUpgradingRef.current) {
-      wasUpgradingRef.current = false;
-      revalidate();
-    }
-  }, [upgrade.isUpgrading, revalidate]);
-
   const reviewPackages = useMemo<SelectablePackage[]>(() => {
     const fetched: SelectablePackage[] = [
-      ...(reviewSource?.formulae ?? []).map((f) => ({
+      ...(data?.formulae ?? []).map((f) => ({
         kind: "formula" as const,
         name: f.name,
         pinned: f.pinned,
       })),
-      ...(reviewSource?.casks ?? []).map((c) => ({
+      ...(data?.casks ?? []).map((c) => ({
         kind: "cask" as const,
         name: c.name,
         pinned: c.pinned,
       })),
     ];
     return applyPinOverrides(fetched, pinOverrides);
-  }, [reviewSource, pinOverrides]);
+  }, [data, pinOverrides]);
 
   // Retire overrides once a fetch agrees with them (or their package left)
   useEffect(() => {
@@ -159,25 +142,21 @@ function ShowUpgradesContent() {
   const shownUpgradableCount = shown.filter((p) => p.pinned !== true).length;
   const allSelected = runPackages.length === shownUpgradableCount && shownUpgradableCount > 0;
   const runTitle = runPackages.length === upgradableCount ? "Upgrade All" : `Upgrade ${runPackages.length} Selected`;
-  // The packages of the run under way, kept from its start: the filter may
-  // change mid-run, and a row outside the run must not read "Pending".
-  const [runKeys, setRunKeys] = useState<ReadonlySet<string>>(new Set());
   const startingRef = useRef(false);
 
   const handleAction = useCallback(() => {
-    // Show the refreshed results, rather than those fetched by the upgrade
-    upgrade.reset();
+    // Show the refreshed results, rather than the status of earlier upgrades
+    setPackageStates(new Map());
     return revalidate();
-  }, [upgrade, revalidate]);
+  }, [revalidate]);
 
   const startUpgrade = useCallback(async () => {
-    if (upgrade.isUpgrading) return;
-    // A package the last run already upgraded stays visible with its status,
-    // but launching another run for it would only no-op after a pointless
-    // brew update — the engine's own reconciliation would drop it anyway.
+    // A package already upgraded from its row stays visible with its status,
+    // but launching a run for it would only no-op after a pointless brew
+    // update — the engine's own reconciliation would drop it anyway.
     const packages: UpgradePackage[] = runPackages
       .map((p) => ({ name: p.name, isCask: p.kind === "cask" }))
-      .filter((pkg) => upgrade.states.get(upgradeKey(pkg))?.status !== "upgraded");
+      .filter((pkg) => packageStates.get(upgradeKey(pkg))?.status !== "upgraded");
     if (packages.length === 0) {
       await showToast({
         style: Toast.Style.Failure,
@@ -186,10 +165,8 @@ function ShowUpgradesContent() {
       });
       return;
     }
-    // `isUpgrading` stays false while the refresh below is cancelled, so a
-    // second start in that window (say, after switching the filter) would
-    // replace this run's keys though the hook rejects its run. Held until the
-    // run ends, this makes the first start the only one.
+    // A second start while the refresh below is cancelled (say, after
+    // switching the filter) would start a second task, which Raycast refuses.
     if (startingRef.current) return;
     startingRef.current = true;
     try {
@@ -197,13 +174,13 @@ function ShowUpgradesContent() {
       // updates — abort the hook's background refresh and wait for its process
       // to release the update lock before the run starts.
       await cancelRefresh();
-      if (upgrade.states.size > 0) upgrade.reset();
-      setRunKeys(new Set(packages.map((pkg) => selectionKey(pkg.isCask ? "cask" : "formula", pkg.name))));
-      await upgrade.upgradeAll(packages);
+      // Raycast returns to Root Search once the task runs. When it refused the
+      // task, a toast says why and the review stays.
+      await startUpgradeTask(packages);
     } finally {
       startingRef.current = false;
     }
-  }, [upgrade, cancelRefresh, runPackages]);
+  }, [packageStates, cancelRefresh, runPackages]);
 
   const toggle = useCallback((key: string) => setSelection(toggleSelection(reviewSelection, key)), [reviewSelection]);
 
@@ -234,20 +211,15 @@ function ShowUpgradesContent() {
 
   const icon = useCallback(
     (item: OutdatedCask | OutdatedFormula, isCask: boolean) => {
-      const state = upgrade.states.get(upgradeKey({ name: item.name, isCask }));
+      const state = packageStates.get(upgradeKey({ name: item.name, isCask }));
       if (state) return statusIcon(state);
       const key = selectionKey(isCask ? "cask" : "formula", item.name);
       const pinned = pinOverrides.get(key) ?? item.pinned;
       if (pinned) return { value: PINNED_ICON, tooltip: "Pinned — unpin to include" };
-      if (upgrade.isUpgrading ? !runKeys.has(key) : reviewSelection.get(key) !== true) {
-        return {
-          value: EXCLUDED_ICON,
-          tooltip: upgrade.isUpgrading ? "Not in this upgrade" : "Excluded from upgrade",
-        };
-      }
-      return upgrade.isUpgrading ? statusIcon(undefined) : { value: INCLUDED_ICON, tooltip: "Included in upgrade" };
+      if (reviewSelection.get(key) !== true) return { value: EXCLUDED_ICON, tooltip: "Excluded from upgrade" };
+      return { value: INCLUDED_ICON, tooltip: "Included in upgrade" };
     },
-    [upgrade.states, upgrade.isUpgrading, pinOverrides, reviewSelection, runKeys],
+    [packageStates, pinOverrides, reviewSelection],
   );
 
   // The list partitions rows into Pinned sections and draws the tack from each
@@ -256,22 +228,10 @@ function ShowUpgradesContent() {
   // with the wrong accessory, until a refetch lands (or forever, if it fails).
   // It is also what tells the whole-machine preview which of its rows are
   // casks: brew's upgrade table does not say.
-  const listSource = applyPinOverridesToResults(
-    upgrade.isUpgrading ? (upgrade.outdated ?? data) : (data ?? upgrade.outdated),
-    pinOverrides,
-  );
+  const listSource = applyPinOverridesToResults(data, pinOverrides);
 
   const actions = useCallback(
     (item: OutdatedCask | OutdatedFormula, isCask: boolean) => {
-      if (upgrade.isUpgrading) {
-        return (
-          <UpgradingActionPanel
-            outdated={item}
-            pinned={(pinOverrides.get(selectionKey(isCask ? "cask" : "formula", item.name)) ?? item.pinned) === true}
-            onCancel={upgrade.cancel}
-          />
-        );
-      }
       const key = selectionKey(isCask ? "cask" : "formula", item.name);
       return (
         <ReviewActionPanel
@@ -286,13 +246,13 @@ function ShowUpgradesContent() {
           onToggleAll={toggleAll}
           onStart={startUpgrade}
           onPinChange={(pinned) => handlePinChange(item, isCask ? "cask" : "formula", pinned)}
-          onUpgrade={(status) => upgrade.setPackageState({ name: item.name, isCask }, { status })}
+          onUpgrade={(status) => setPackageState({ name: item.name, isCask }, { status })}
           onAction={handleAction}
         />
       );
     },
     [
-      upgrade,
+      setPackageState,
       listSource,
       pinOverrides,
       reviewSelection,
@@ -310,9 +270,8 @@ function ShowUpgradesContent() {
   return (
     <OutdatedList
       outdated={listSource}
-      isLoading={isLoading || isRefreshing || upgrade.isUpgrading}
+      isLoading={isLoading || isRefreshing}
       filterType={filter}
-      searchBarPlaceholder={upgrade.isUpgrading ? "Upgrading…" : undefined}
       searchBarAccessory={<InstallableFilterDropdown onSelect={setFilter} />}
       searchText={searchText}
       onSearchTextChange={setSearchText}

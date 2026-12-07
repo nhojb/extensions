@@ -940,36 +940,3 @@ export function OutdatedActionPanel(
     </ActionPanel>
   );
 }
-
-/**
- * Actions available while an upgrade is running.
- *
- * Other brew actions are omitted, since Homebrew does not support concurrent processes.
- */
-export function UpgradingActionPanel(props: {
-  outdated: OutdatedCask | OutdatedFormula;
-  /** Effective pin state; the payload's own value may be a stale snapshot. */
-  pinned?: boolean;
-  onCancel: () => void;
-}) {
-  // A pinned row is skipped by the run, and brew refuses a named pinned
-  // package — so it gets no upgrade command to copy.
-  const pinned = props.pinned ?? props.outdated.pinned === true;
-  return (
-    <ActionPanel>
-      <Action
-        title="Cancel Upgrade"
-        icon={Icon.XMarkCircle}
-        style={Action.Style.Destructive}
-        onAction={props.onCancel}
-      />
-      {!pinned && (
-        <Action.CopyToClipboard
-          title="Copy Upgrade Command"
-          content={brewUpgradeCommand(props.outdated)}
-          shortcut={{ modifiers: ["cmd", "opt"], key: "c" }}
-        />
-      )}
-    </ActionPanel>
-  );
-}
